@@ -7,6 +7,7 @@ Bot em Python para Telegram que integra com o Runrun.it, permitindo criar e gere
 ## Funcionalidades
 
 - **Criar tarefas** com fluxo de confirmação antes de enviar (evita erros de digitação)
+- **Tempo padrão de 30min** registrado automaticamente ao criar a tarefa, com opção de escolher outro
 - **Listar tarefas em aberto** e gerenciá-las via botões
 - **Entregar tarefas** diretamente pelo bot
 - **Registrar tempo trabalhado** (30min, 1h, 2h, 3h, 4h)
@@ -26,6 +27,16 @@ Bot em Python para Telegram que integra com o Runrun.it, permitindo criar e gere
 | `/minhas_tarefas`   | Lista suas tarefas em aberto        |
 | `/cancelar`         | Cancela qualquer operação pendente  |
 | _(texto livre)_     | Inicia o fluxo de criação de tarefa |
+
+### Alterar o tempo na criação
+
+Por padrão, toda tarefa criada recebe **30min** de tempo trabalhado. Para escolher outro tempo, inclua o parâmetro `/change-build-hours` em qualquer posição do texto:
+
+```
+/change-build-hours Ajustar relatório mensal
+```
+
+O parâmetro é removido do texto da tarefa e, após a confirmação, o bot exibe os botões de tempo (30min, 1h, 2h, 3h, 4h ou Nenhuma).
 
 > 💡 Configure os comandos no @BotFather com `/setcommands` para que apareçam no menu do Telegram.
 
