@@ -1,8 +1,6 @@
 import os
 import re
-import time
 import datetime
-import threading
 import telebot
 from telebot import types
 import requests
@@ -39,9 +37,6 @@ ALLOWED_USER_IDS = [
     if uid.strip()
 ]
 
-# Timeout em segundos para confirmações pendentes (5 minutos)
-CONFIRMATION_TIMEOUT = 300
-
 # Tempo registrado automaticamente ao criar uma tarefa (30min)
 DEFAULT_BUILD_SECONDS = 1800
 
@@ -51,19 +46,21 @@ _CHANGE_HOURS_RE   = re.compile(
     rf"(?<!\S){re.escape(CHANGE_HOURS_PARAM)}(?!\S)[ \t]*", re.IGNORECASE
 )
 
+# Mensagem que começa com um comando (ex: "/minhas_tarefa"), para não virar tarefa por engano
+_COMMAND_RE = re.compile(r"/\w[\w-]*(@\w+)?(\s|$)")
+
 bot = telebot.TeleBot(API_TOKEN)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Estado em memória
 #
-# draft_tasks:     { chat_id: { "text": str, "msg_id": int, "expires_at": float,
-#                               "awaiting_edit": bool, "change_hours": bool } }
-#                  Tarefa aguardando confirmação do usuário.
+# failed_tasks:    { (chat_id, msg_id): { "text": str, "change_hours": bool } }
+#                  Criação que falhou, aguardando nova tentativa.
 #
-# pending_hours:   { chat_id: { "task_id": int, "msg_id": int } }
-#                  Tarefa criada, aguardando escolha de horas (/change-build-hours)
-#                  ou nova tentativa de registro do tempo.
+# pending_hours:   { (chat_id, msg_id): int }
+#                  ID da tarefa criada, aguardando escolha de horas
+#                  (/change-build-hours) ou nova tentativa de registro do tempo.
 #
 # selected_tasks:  { (chat_id, task_id): dict }  +  { (chat_id, "list"): [dict] }
 #                  Tarefas listadas / selecionadas para ação.
@@ -75,35 +72,11 @@ bot = telebot.TeleBot(API_TOKEN)
 #                  Trava contra duplo clique — descarta callbacks enquanto True.
 # ─────────────────────────────────────────────────────────────────────────────
 
-draft_tasks      = {}
+failed_tasks     = {}
 pending_hours    = {}
 selected_tasks   = {}
 pending_comments = {}
 processing       = {}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Limpeza automática de drafts expirados
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _cleanup_expired_drafts():
-    while True:
-        time.sleep(60)
-        now = time.time()
-        expired = [cid for cid, d in list(draft_tasks.items()) if d["expires_at"] < now]
-        for cid in expired:
-            draft = draft_tasks.pop(cid, None)
-            if draft:
-                try:
-                    bot.edit_message_text(
-                        "⏰ Criação cancelada por inatividade.",
-                        cid,
-                        draft["msg_id"],
-                    )
-                except Exception:
-                    pass
-
-threading.Thread(target=_cleanup_expired_drafts, daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -234,16 +207,6 @@ def adicionar_tempo(task_id: int, seconds: int):
 # Teclados
 # ─────────────────────────────────────────────────────────────────────────────
 
-def build_confirm_keyboard():
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    markup.add(
-        types.InlineKeyboardButton("✅ Confirmar", callback_data="confirm_create"),
-        types.InlineKeyboardButton("✏️ Editar",    callback_data="confirm_edit"),
-        types.InlineKeyboardButton("❌ Cancelar",  callback_data="confirm_cancel"),
-    )
-    return markup
-
-
 def build_hours_keyboard(task_id: int):
     markup = types.InlineKeyboardMarkup(row_width=3)
     markup.add(
@@ -314,7 +277,7 @@ def send_welcome(message):
     bot.reply_to(
         message,
         "👋 *Bot Runrun.it*\n\n"
-        "• Envie um texto para *criar um ticket* (com confirmação)\n"
+        "• Envie um texto para *criar um ticket* na hora\n"
         f"• O tempo padrão é *{_seconds_label(DEFAULT_BUILD_SECONDS)}*. Inclua `{CHANGE_HOURS_PARAM}` "
         "no texto para escolher outro\n"
         "• /minhas\\_tarefas — lista e gerencia suas tarefas em aberto\n"
@@ -329,8 +292,9 @@ def cmd_cancelar(message):
     if not is_authorized(message.from_user.id):
         return _deny(message)
     chat_id = message.chat.id
-    draft_tasks.pop(chat_id, None)
-    pending_hours.pop(chat_id, None)
+    for estado in (failed_tasks, pending_hours):
+        for key in [k for k in list(estado) if k[0] == chat_id]:
+            estado.pop(key, None)
     pending_comments.pop(chat_id, None)
     _unlock(chat_id)
     bot.reply_to(message, "🚫 Operação cancelada.")
@@ -392,33 +356,7 @@ def handle_message(message):
             bot.reply_to(message, f"❌ Erro ao comentar (status {resp.status_code}). Tente novamente.")
         return
 
-    # ── Aguardando edição do texto do draft ──
-    if chat_id in draft_tasks and draft_tasks[chat_id].get("awaiting_edit"):
-        draft = draft_tasks[chat_id]
-        texto, change_hours = _extract_change_hours(texto)
-        if not texto:
-            bot.reply_to(message, "✏️ Envie também o texto da tarefa.")
-            return
-
-        draft["text"]          = texto
-        draft["change_hours"]  = draft["change_hours"] or change_hours
-        draft["awaiting_edit"] = False
-        draft["expires_at"]    = time.time() + CONFIRMATION_TIMEOUT
-
-        try:
-            bot.delete_message(chat_id, message.message_id)
-        except Exception:
-            pass
-
-        bot.edit_message_text(
-            _preview_text(texto, draft["change_hours"]),
-            chat_id, draft["msg_id"],
-            parse_mode="Markdown",
-            reply_markup=build_confirm_keyboard(),
-        )
-        return
-
-    # ── Novo draft ──
+    # ── Nova tarefa ──
     texto, change_hours = _extract_change_hours(texto)
     if not texto:
         bot.reply_to(
@@ -428,29 +366,42 @@ def handle_message(message):
         )
         return
 
-    sent = bot.reply_to(
-        message,
-        _preview_text(texto, change_hours),
+    if _COMMAND_RE.match(texto):
+        bot.reply_to(message, "❓ Comando não reconhecido. Use /help para ver as opções.")
+        return
+
+    sent = bot.reply_to(message, "⏳ Criando tarefa…")
+    _criar_tarefa(chat_id, sent.message_id, texto, change_hours)
+
+
+def _criar_tarefa(chat_id: int, msg_id: int, texto: str, change_hours: bool):
+    """Cria a tarefa e registra o tempo padrão, ou exibe os botões de tempo se solicitado."""
+    resp = criar_tarefa_runrun(texto)
+    if resp.status_code not in (200, 201):
+        failed_tasks[(chat_id, msg_id)] = {"text": texto, "change_hours": change_hours}
+        bot.edit_message_text(
+            f"❌ Erro ao criar tarefa (status {resp.status_code}).",
+            chat_id, msg_id,
+            reply_markup=build_retry_keyboard("retry_create"),
+        )
+        return
+
+    task_id = resp.json().get("id")
+
+    if not change_hours:
+        bot.edit_message_text(
+            f"✅ Tarefa *{task_id}* criada!\n\n⏳ Registrando tempo…",
+            chat_id, msg_id, parse_mode="Markdown",
+        )
+        _registrar_tempo_criacao(chat_id, msg_id, task_id, DEFAULT_BUILD_SECONDS)
+        return
+
+    pending_hours[(chat_id, msg_id)] = task_id
+    bot.edit_message_text(
+        f"✅ Tarefa *{task_id}* criada!\n\nQuanto tempo já foi trabalhado nela?",
+        chat_id, msg_id,
         parse_mode="Markdown",
-        reply_markup=build_confirm_keyboard(),
-    )
-    draft_tasks[chat_id] = {
-        "text":          texto,
-        "msg_id":        sent.message_id,
-        "expires_at":    time.time() + CONFIRMATION_TIMEOUT,
-        "awaiting_edit": False,
-        "change_hours":  change_hours,
-    }
-
-
-def _preview_text(texto: str, change_hours: bool) -> str:
-    tempo  = "escolher após criar" if change_hours else _seconds_label(DEFAULT_BUILD_SECONDS)
-    titulo = texto[:80] + ("…" if len(texto) > 80 else "")
-    return (
-        f"📋 *Nova tarefa — confirme antes de criar:*\n\n"
-        f"*Título:* {titulo}\n"
-        f"*Tempo:* {tempo}\n\n"
-        f"_Toque em Confirmar para criar ou Editar para corrigir._"
+        reply_markup=build_hours_keyboard(task_id),
     )
 
 
@@ -459,7 +410,7 @@ def _registrar_tempo_criacao(chat_id: int, msg_id: int, task_id: int, seconds: i
     resp = adicionar_tempo(task_id, seconds)
     if resp.status_code not in (200, 201):
         # Mantém o estado para que o botão "Tentar novamente" funcione
-        pending_hours[chat_id] = {"task_id": task_id, "msg_id": msg_id}
+        pending_hours[(chat_id, msg_id)] = task_id
         bot.edit_message_text(
             f"✅ Tarefa *{task_id}* criada, mas falha ao registrar tempo.",
             chat_id, msg_id,
@@ -487,69 +438,15 @@ def handle_callback(call):
     chat_id = call.message.chat.id
     msg_id  = call.message.message_id
 
-    # ── Confirmação de criação ──────────────────────────────────────────────
-    if data == "confirm_create":
-        if not _lock(chat_id):
-            bot.answer_callback_query(call.id, "⏳ Aguarde…")
+    # ── Nova tentativa de criação ──────────────────────────────────────────
+    if data == "retry_create":
+        failed = failed_tasks.pop((chat_id, msg_id), None)
+        if not failed:
+            bot.answer_callback_query(call.id, "Sessão expirada. Envie o texto novamente.")
             return
-
-        draft = draft_tasks.get(chat_id)
-        if not draft:
-            bot.answer_callback_query(call.id, "⏰ Sessão expirada. Envie o texto novamente.")
-            _unlock(chat_id)
-            return
-
         bot.answer_callback_query(call.id)
         bot.edit_message_text("⏳ Criando tarefa…", chat_id, msg_id)
-
-        resp = criar_tarefa_runrun(draft["text"])
-        draft_tasks.pop(chat_id, None)
-
-        if resp.status_code not in (200, 201):
-            bot.edit_message_text(
-                f"❌ Erro ao criar tarefa (status {resp.status_code}).",
-                chat_id, msg_id,
-                reply_markup=build_retry_keyboard("confirm_create"),
-            )
-            _unlock(chat_id)
-            return
-
-        task_id = resp.json().get("id")
-        _unlock(chat_id)
-
-        if not draft["change_hours"]:
-            bot.edit_message_text(
-                f"✅ Tarefa *{task_id}* criada!\n\n⏳ Registrando tempo…",
-                chat_id, msg_id, parse_mode="Markdown",
-            )
-            _registrar_tempo_criacao(chat_id, msg_id, task_id, DEFAULT_BUILD_SECONDS)
-            return
-
-        pending_hours[chat_id] = {"task_id": task_id, "msg_id": msg_id}
-
-        bot.edit_message_text(
-            f"✅ Tarefa *{task_id}* criada!\n\nQuanto tempo já foi trabalhado nela?",
-            chat_id, msg_id,
-            parse_mode="Markdown",
-            reply_markup=build_hours_keyboard(task_id),
-        )
-        return
-
-    if data == "confirm_edit":
-        draft = draft_tasks.get(chat_id)
-        if not draft:
-            bot.answer_callback_query(call.id, "⏰ Sessão expirada.")
-            return
-        draft["awaiting_edit"] = True
-        draft["expires_at"]    = time.time() + CONFIRMATION_TIMEOUT
-        bot.answer_callback_query(call.id)
-        bot.edit_message_text("✏️ Envie o texto corrigido:", chat_id, msg_id)
-        return
-
-    if data == "confirm_cancel":
-        draft_tasks.pop(chat_id, None)
-        bot.answer_callback_query(call.id, "Cancelado.")
-        bot.edit_message_text("🚫 Criação cancelada.", chat_id, msg_id)
+        _criar_tarefa(chat_id, msg_id, failed["text"], failed["change_hours"])
         return
 
     # ── Escolha de horas após criação ──────────────────────────────────────
@@ -558,12 +455,9 @@ def handle_callback(call):
         task_id = int(parts[1])
         seconds = int(parts[2])
 
-        state = pending_hours.get(chat_id)
-        if not state or state["task_id"] != task_id:
+        if pending_hours.pop((chat_id, msg_id), None) != task_id:
             bot.answer_callback_query(call.id, "Sessão expirada.")
             return
-
-        pending_hours.pop(chat_id, None)
 
         bot.answer_callback_query(call.id)
         if seconds > 0:
@@ -701,6 +595,8 @@ def handle_callback(call):
 
     # ── Cancelar inline (fecha o menu sem apagar) ──────────────────────────
     if data == "cancel_inline":
+        failed_tasks.pop((chat_id, msg_id), None)
+        pending_hours.pop((chat_id, msg_id), None)
         bot.answer_callback_query(call.id, "Cancelado.")
         try:
             bot.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
